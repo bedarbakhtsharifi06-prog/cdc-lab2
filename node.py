@@ -1,4 +1,3 @@
-
 import json
 import os
 import time
@@ -13,8 +12,8 @@ lamport = 0
 sequence = 0
 messages = []
 seen = set()
+pending = []
 
-# Vector clock: one counter for each node
 vc = {
     "node-a": 0,
     "node-b": 0,
@@ -24,8 +23,70 @@ vc = {
 lock = threading.Lock()
 
 
+def count_messages():
+    counts = {
+        "node-a": 0,
+        "node-b": 0,
+        "node-c": 0,
+    }
+
+    for message in messages:
+        counts[message["from"]] += 1
+
+    return counts
+
+
+def dependencies_ready(message):
+    counts = count_messages()
+    required = message.get("seen", {})
+
+    for node in counts:
+        if counts[node] < required.get(node, 0):
+            return False
+
+    return True
+
+
+def process_pending():
+    global lamport
+
+    while True:
+        ready_message = None
+
+        for message in pending:
+            if dependencies_ready(message):
+                ready_message = message
+                break
+
+        if ready_message is None:
+            return
+
+        pending.remove(ready_message)
+
+        lamport = max(
+            lamport,
+            ready_message["lamport"]
+        ) + 1
+
+        received_vc = ready_message["vc"]
+
+        for node in vc:
+            vc[node] = max(
+                vc[node],
+                received_vc.get(node, 0)
+            )
+
+        vc[NODE_ID] += 1
+
+        messages.append({
+            "text": ready_message["text"],
+            "from": ready_message["from"],
+            "lamport": ready_message["lamport"],
+            "vc": dict(received_vc),
+        })
+
+
 def broadcast(peer, message):
-    """Keep trying until the other node receives the message."""
     url = f"http://{peer}/_message"
 
     while True:
@@ -62,6 +123,7 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self):
+
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
 
@@ -86,7 +148,6 @@ class Handler(BaseHTTPRequestHandler):
                 )
 
             with lock:
-                # Sending event
                 lamport += 1
                 vc[NODE_ID] += 1
                 sequence += 1
@@ -97,6 +158,7 @@ class Handler(BaseHTTPRequestHandler):
                     "from": NODE_ID,
                     "lamport": lamport,
                     "vc": dict(vc),
+                    "seen": count_messages(),
                 }
 
                 seen.add(message["id"])
@@ -108,9 +170,10 @@ class Handler(BaseHTTPRequestHandler):
                     "vc": dict(vc),
                 })
 
+                process_pending()
+
             self.reply(200, {"ok": True})
 
-            # Send to other nodes in the background
             for peer in PEERS:
                 threading.Thread(
                     target=broadcast,
@@ -130,35 +193,13 @@ class Handler(BaseHTTPRequestHandler):
                 )
 
             with lock:
-                # Ignore duplicate messages
                 if message_id in seen:
                     return self.reply(200, {"duplicate": True})
 
                 seen.add(message_id)
+                pending.append(message)
 
-                # Update Lamport clock
-                lamport = max(
-                    lamport, message["lamport"]
-                ) + 1
-
-                # Update vector clock
-                received_vc = message["vc"]
-
-                for node in vc:
-                    vc[node] = max(
-                        vc[node],
-                        received_vc.get(node, 0)
-                    )
-
-                # Receiving event
-                vc[NODE_ID] += 1
-
-                messages.append({
-                    "text": message["text"],
-                    "from": message["from"],
-                    "lamport": message["lamport"],
-                    "vc": dict(received_vc),
-                })
+                process_pending()
 
             return self.reply(200, {"ok": True})
 
