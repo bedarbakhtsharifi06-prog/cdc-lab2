@@ -1,16 +1,21 @@
-
 import json
 import os
 import time
 import threading
 import urllib.request
+import queue
+import uuid
+
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
 
 NODE_ID = os.environ["NODE_ID"]
 PEERS = [p for p in os.environ["PEERS"].split(",") if p]
+PEER_NAMES = [peer.split(":")[0] for peer in PEERS]
 
 lamport = 0
 sequence = 0
+
 messages = []
 seen = set()
 pending = []
@@ -21,14 +26,22 @@ vc = {
     "node-c": 0,
 }
 
-# Part 4: Replicated key-value store
+# PART 4: REPLICATED KEY-VALUE STORE
+
 kv_store = {}
-kv_sequence = {}
+
+# PART 6: CHANDY-LAMPERT SNAPSHOTS
+
+balance = 1000
+transfers_seen = set()
+snapshots = {}
 
 lock = threading.Lock()
 
 
+# ============================================================
 # PART 3: CAUSAL ORDERING
+# ============================================================
 
 def count_messages():
     counts = {
@@ -93,7 +106,9 @@ def process_pending():
         })
 
 
-# COMMON BACKGROUND HTTP SENDER
+# ============================================================
+# COMMON HTTP SENDER
+# ============================================================
 
 def send_until_success(peer, path, message):
     url = f"http://{peer}{path}"
@@ -121,11 +136,11 @@ def broadcast(peer, message):
     send_until_success(peer, "/_message", message)
 
 
+# ============================================================
 # PART 4: VERSION VECTOR FUNCTIONS
+# ============================================================
 
 def is_after(clock_x, clock_y):
-    """Return True if clock_x is causally after clock_y."""
-
     nodes = set(clock_x) | set(clock_y)
 
     greater_or_equal = all(
@@ -142,23 +157,17 @@ def is_after(clock_x, clock_y):
 
 
 def merge_version(key, version):
-    """Merge a version while preserving concurrent versions."""
-
     versions = kv_store.setdefault(key, [])
-
     new_clock = version["vc"]
 
-    # Ignore an identical version.
     for old in versions:
         if old["vc"] == new_clock:
             return
 
-    # If an existing version is newer, ignore this old version.
     for old in versions:
         if is_after(old["vc"], new_clock):
             return
 
-    # Remove versions that the new version replaces.
     versions[:] = [
         old for old in versions
         if not is_after(new_clock, old["vc"])
@@ -176,7 +185,175 @@ def broadcast_version(peer, key, version):
     send_until_success(peer, "/_kv", message)
 
 
+# ============================================================
+# PART 6: ORDERED OUTGOING MESSAGE QUEUES
+# ============================================================
+
+outgoing_queues = {
+    peer: queue.Queue()
+    for peer in PEERS
+}
+
+
+def queue_message(peer, path, message):
+    outgoing_queues[peer].put((path, message))
+
+
+def queue_sender(peer):
+    while True:
+        path, message = outgoing_queues[peer].get()
+
+        try:
+            send_until_success(peer, path, message)
+        finally:
+            outgoing_queues[peer].task_done()
+
+
+for peer in PEERS:
+    threading.Thread(
+        target=queue_sender,
+        args=(peer,),
+        daemon=True,
+    ).start()
+
+
+# ============================================================
+# PART 6: SNAPSHOT FUNCTIONS
+# ============================================================
+
+def make_snapshot_state():
+    return {
+        "balance": balance,
+        "in_flight": {
+            peer_name: []
+            for peer_name in PEER_NAMES
+        },
+        "recording": {
+            peer_name: True
+            for peer_name in PEER_NAMES
+        },
+        "done": False,
+    }
+
+
+def start_snapshot(snapshot_id):
+    with lock:
+        if snapshot_id in snapshots:
+            return
+
+        snapshots[snapshot_id] = make_snapshot_state()
+
+        # Send a marker to every other node.
+        for peer in PEERS:
+            queue_message(
+                peer,
+                "/_marker",
+                {
+                    "id": snapshot_id,
+                    "from": NODE_ID,
+                },
+            )
+
+
+def receive_marker(snapshot_id, sender):
+    with lock:
+        if sender not in PEER_NAMES:
+            return
+
+        if snapshot_id not in snapshots:
+            # First marker: record this node's local state.
+            snapshots[snapshot_id] = make_snapshot_state()
+
+            # The channel that delivered the first marker is empty.
+            snapshots[snapshot_id]["recording"][sender] = False
+
+            # Forward markers to all other nodes.
+            for peer in PEERS:
+                queue_message(
+                    peer,
+                    "/_marker",
+                    {
+                        "id": snapshot_id,
+                        "from": NODE_ID,
+                    },
+                )
+
+        else:
+            # A marker closes the corresponding incoming channel.
+            snapshots[snapshot_id]["recording"][sender] = False
+
+        # Snapshot is complete when all incoming channels are closed.
+        snapshots[snapshot_id]["done"] = not any(
+            snapshots[snapshot_id]["recording"].values()
+        )
+
+
+# ============================================================
+# PART 6: MONEY TRANSFERS
+# ============================================================
+
+def initiate_transfer(target, amount):
+    global balance
+
+    peer = None
+
+    for candidate in PEERS:
+        if candidate.split(":")[0] == target:
+            peer = candidate
+            break
+
+    if peer is None:
+        return False
+
+    transfer_id = str(uuid.uuid4())
+
+    message = {
+        "id": transfer_id,
+        "from": NODE_ID,
+        "to": target,
+        "amount": amount,
+    }
+
+    with lock:
+        # Money leaves the sender immediately.
+        balance -= amount
+
+        # Queue the transfer in order.
+        queue_message(
+            peer,
+            "/_transfer",
+            message,
+        )
+
+    return True
+
+
+def receive_transfer(message):
+    global balance
+
+    transfer_id = message["id"]
+    sender = message["from"]
+    amount = message["amount"]
+
+    with lock:
+        # Avoid adding the same transfer twice.
+        if transfer_id in transfers_seen:
+            return
+
+        transfers_seen.add(transfer_id)
+
+        # Record money in flight in every active snapshot.
+        for snapshot in snapshots.values():
+            if snapshot["recording"].get(sender, False):
+                snapshot["in_flight"][sender].append(amount)
+
+        # Money arrives at this node.
+        balance += amount
+
+
+# ============================================================
 # HTTP SERVER
+# ============================================================
 
 class Handler(BaseHTTPRequestHandler):
 
@@ -193,10 +370,46 @@ class Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         return json.loads(self.rfile.read(length) or b"{}")
 
+    # --------------------------------------------------------
+    # GET REQUESTS
+    # --------------------------------------------------------
+
     def do_GET(self):
 
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
+
+        # PART 6: GET BALANCE
+        if self.path == "/balance":
+            with lock:
+                current_balance = balance
+
+            return self.reply(200, {
+                "balance": current_balance
+            })
+
+        # PART 6: GET SNAPSHOT
+        if self.path.startswith("/snapshot/"):
+            snapshot_id = self.path[len("/snapshot/"):]
+
+            with lock:
+                snapshot = snapshots.get(snapshot_id)
+
+                if snapshot is None:
+                    return self.reply(404, {
+                        "error": "snapshot not found"
+                    })
+
+                result = {
+                    "done": snapshot["done"],
+                    "balance": snapshot["balance"],
+                    "in_flight": {
+                        node: list(amounts)
+                        for node, amounts in snapshot["in_flight"].items()
+                    },
+                }
+
+            return self.reply(200, result)
 
         if self.path == "/log":
             with lock:
@@ -204,7 +417,7 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"messages": result})
 
-        # PART 4: GET /kv/key
+        # PART 4: GET KEY-VALUE
         if self.path.startswith("/kv/"):
             key = self.path[len("/kv/"):]
 
@@ -224,8 +437,11 @@ class Handler(BaseHTTPRequestHandler):
 
         return self.reply(404, {"error": "not found"})
 
+    # --------------------------------------------------------
+    # PUT REQUESTS
+    # --------------------------------------------------------
+
     def do_PUT(self):
-        global sequence
 
         if not self.path.startswith("/kv/"):
             return self.reply(404, {"error": "not found"})
@@ -248,8 +464,6 @@ class Handler(BaseHTTPRequestHandler):
         with lock:
             versions = kv_store.setdefault(key, [])
 
-            # Find the highest counter already used by this node
-            # for this key.
             highest = max(
                 [version["vc"].get(NODE_ID, 0) for version in versions]
                 + [context.get(NODE_ID, 0)]
@@ -265,7 +479,6 @@ class Handler(BaseHTTPRequestHandler):
 
             merge_version(key, version)
 
-        # Answer the client before sending to other nodes.
         self.reply(200, {"ok": True})
 
         # Replicate in the background.
@@ -277,6 +490,10 @@ class Handler(BaseHTTPRequestHandler):
             ).start()
 
         return
+
+    # --------------------------------------------------------
+    # POST REQUESTS
+    # --------------------------------------------------------
 
     def do_POST(self):
         global lamport, sequence
@@ -368,6 +585,66 @@ class Handler(BaseHTTPRequestHandler):
 
             return self.reply(200, {"ok": True})
 
+        # PART 6: START MONEY TRANSFER
+        if self.path == "/transfer":
+            data = self.body()
+            target = data.get("to")
+            amount = data.get("amount")
+
+            if target not in PEER_NAMES:
+                return self.reply(400, {"error": "invalid destination"})
+
+            if type(amount) is not int or amount <= 0:
+                return self.reply(400, {"error": "amount must be a positive integer"})
+
+            if not initiate_transfer(target, amount):
+                return self.reply(400, {"error": "transfer failed"})
+
+            return self.reply(200, {"ok": True})
+
+        # PART 6: RECEIVE MONEY TRANSFER
+        if self.path == "/_transfer":
+            message = self.body()
+
+            if (
+                not isinstance(message.get("id"), str)
+                or message.get("from") not in PEER_NAMES
+                or message.get("to") != NODE_ID
+                or type(message.get("amount")) is not int
+                or message["amount"] <= 0
+            ):
+                return self.reply(400, {"error": "invalid transfer"})
+
+            receive_transfer(message)
+
+            return self.reply(200, {"ok": True})
+
+        # PART 6: START SNAPSHOT
+        if self.path == "/snapshot":
+            snapshot_id = str(uuid.uuid4())
+
+            start_snapshot(snapshot_id)
+
+            return self.reply(200, {
+                "id": snapshot_id
+            })
+
+        # PART 6: RECEIVE SNAPSHOT MARKER
+        if self.path == "/_marker":
+            message = self.body()
+            snapshot_id = message.get("id")
+            sender = message.get("from")
+
+            if (
+                not isinstance(snapshot_id, str)
+                or sender not in PEER_NAMES
+            ):
+                return self.reply(400, {"error": "invalid marker"})
+
+            receive_marker(snapshot_id, sender)
+
+            return self.reply(200, {"ok": True})
+
         return self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
@@ -375,6 +652,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 ThreadingHTTPServer(
-    ("0.0.0.0", 8000), Handler
+    ("0.0.0.0", 8000),
+    Handler,
 ).serve_forever()
-
