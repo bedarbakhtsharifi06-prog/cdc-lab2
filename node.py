@@ -1,13 +1,45 @@
-"""One node. Start from this file or replace it: any language is fine, only the HTTP API counts."""
 import json
 import os
+import time
+import threading
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-NODE_ID = os.environ["NODE_ID"]                 # e.g. "node-a"
-PEERS = os.environ["PEERS"].split(",")          # e.g. ["node-b:8000", "node-c:8000"]
+NODE_ID = os.environ["NODE_ID"]
+PEERS = [p for p in os.environ["PEERS"].split(",") if p]
+
+lamport = 0
+sequence = 0
+messages = []
+seen = set()
+
+lock = threading.Lock()
+
+
+def broadcast(peer, message):
+    """Keep trying until the other node receives the message."""
+    url = f"http://{peer}/_message"
+
+    while True:
+        try:
+            data = json.dumps(message).encode()
+            request = urllib.request.Request(
+                url,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+
+            with urllib.request.urlopen(request, timeout=1) as response:
+                if 200 <= response.status < 300:
+                    return
+
+        except Exception:
+            time.sleep(0.5)
 
 
 class Handler(BaseHTTPRequestHandler):
+
     def reply(self, status, body):
         data = json.dumps(body).encode()
         self.send_response(status)
@@ -17,18 +49,83 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def body(self):
-        return json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or "{}")
+        length = int(self.headers.get("Content-Length", 0))
+        return json.loads(self.rfile.read(length) or b"{}")
 
     def do_GET(self):
         if self.path == "/health":
             return self.reply(200, {"node": NODE_ID})
-        self.reply(404, {"error": "not implemented"})       # TODO: /log (Part 1), /kv/<key> (Part 4)
+
+        if self.path == "/log":
+            with lock:
+                result = list(messages)
+            return self.reply(200, {"messages": result})
+
+        return self.reply(404, {"error": "not found"})
 
     def do_POST(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /say (Part 1)
+        global lamport, sequence
 
-    def do_PUT(self):
-        self.reply(404, {"error": "not implemented"})       # TODO: /kv/<key> (Part 4)
+        if self.path == "/say":
+            data = self.body()
+            text = data.get("text")
+
+            if not isinstance(text, str):
+                return self.reply(400, {"error": "text must be a string"})
+
+            with lock:
+                lamport += 1
+                sequence += 1
+
+                message = {
+                    "id": f"{NODE_ID}:{sequence}",
+                    "text": text,
+                    "from": NODE_ID,
+                    "lamport": lamport,
+                }
+
+                seen.add(message["id"])
+                messages.append({
+                    "text": text,
+                    "from": NODE_ID,
+                    "lamport": lamport,
+                })
+
+            self.reply(200, {"ok": True})
+
+            for peer in PEERS:
+                threading.Thread(
+                    target=broadcast,
+                    args=(peer, message),
+                    daemon=True,
+                ).start()
+
+            return
+
+        if self.path == "/_message":
+            message = self.body()
+            message_id = message.get("id")
+
+            if not message_id:
+                return self.reply(400, {"error": "missing message id"})
+
+            with lock:
+                if message_id in seen:
+                    return self.reply(200, {"duplicate": True})
+
+                seen.add(message_id)
+
+                lamport = max(lamport, message["lamport"]) + 1
+
+                messages.append({
+                    "text": message["text"],
+                    "from": message["from"],
+                    "lamport": message["lamport"],
+                })
+
+            return self.reply(200, {"ok": True})
+
+        return self.reply(404, {"error": "not found"})
 
     def log_message(self, *args):
         pass
