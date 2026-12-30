@@ -1,3 +1,4 @@
+
 import json
 import os
 import time
@@ -13,6 +14,13 @@ sequence = 0
 messages = []
 seen = set()
 
+# Vector clock: one counter for each node
+vc = {
+    "node-a": 0,
+    "node-b": 0,
+    "node-c": 0,
+}
+
 lock = threading.Lock()
 
 
@@ -23,6 +31,7 @@ def broadcast(peer, message):
     while True:
         try:
             data = json.dumps(message).encode()
+
             request = urllib.request.Request(
                 url,
                 data=data,
@@ -59,6 +68,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/log":
             with lock:
                 result = list(messages)
+
             return self.reply(200, {"messages": result})
 
         return self.reply(404, {"error": "not found"})
@@ -71,10 +81,14 @@ class Handler(BaseHTTPRequestHandler):
             text = data.get("text")
 
             if not isinstance(text, str):
-                return self.reply(400, {"error": "text must be a string"})
+                return self.reply(
+                    400, {"error": "text must be a string"}
+                )
 
             with lock:
+                # Sending event
                 lamport += 1
+                vc[NODE_ID] += 1
                 sequence += 1
 
                 message = {
@@ -82,17 +96,21 @@ class Handler(BaseHTTPRequestHandler):
                     "text": text,
                     "from": NODE_ID,
                     "lamport": lamport,
+                    "vc": dict(vc),
                 }
 
                 seen.add(message["id"])
+
                 messages.append({
                     "text": text,
                     "from": NODE_ID,
                     "lamport": lamport,
+                    "vc": dict(vc),
                 })
 
             self.reply(200, {"ok": True})
 
+            # Send to other nodes in the background
             for peer in PEERS:
                 threading.Thread(
                     target=broadcast,
@@ -107,20 +125,39 @@ class Handler(BaseHTTPRequestHandler):
             message_id = message.get("id")
 
             if not message_id:
-                return self.reply(400, {"error": "missing message id"})
+                return self.reply(
+                    400, {"error": "missing message id"}
+                )
 
             with lock:
+                # Ignore duplicate messages
                 if message_id in seen:
                     return self.reply(200, {"duplicate": True})
 
                 seen.add(message_id)
 
-                lamport = max(lamport, message["lamport"]) + 1
+                # Update Lamport clock
+                lamport = max(
+                    lamport, message["lamport"]
+                ) + 1
+
+                # Update vector clock
+                received_vc = message["vc"]
+
+                for node in vc:
+                    vc[node] = max(
+                        vc[node],
+                        received_vc.get(node, 0)
+                    )
+
+                # Receiving event
+                vc[NODE_ID] += 1
 
                 messages.append({
                     "text": message["text"],
                     "from": message["from"],
                     "lamport": message["lamport"],
+                    "vc": dict(received_vc),
                 })
 
             return self.reply(200, {"ok": True})
@@ -131,4 +168,6 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
-ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()
+ThreadingHTTPServer(
+    ("0.0.0.0", 8000), Handler
+).serve_forever()
